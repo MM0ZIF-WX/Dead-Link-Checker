@@ -48,7 +48,7 @@
 
 						$bar.css('width', pct + '%');
 						$text.text(
-							'Scanned ' + processed + ' of ' + total + ' posts (' +
+							'Scanned ' + processed + ' of ' + total + ' items (' +
 							data.links_checked + ' links checked)...'
 						);
 

@@ -3,7 +3,7 @@
  * Plugin Name:       Dead Link Checker & Replacer
  * Plugin URI:        https://github.com/MM0ZIF-WX/Dead-Link-Checker
  * Description:       Automatically scans your WordPress content every 24 hours for broken links, lists all dead links found, and lets you update them to a new URL directly from the dashboard.
- * Version:           1.0.2
+ * Version:           1.1.0
  * Requires at least: 5.8
  * Requires PHP:      7.4
  * Author:            Marcus Hazel-McGown - MM0ZIF.
@@ -16,11 +16,11 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'DLC_VERSION', '1.0.0' );
+define( 'DLC_VERSION', '1.1.0' );
 define( 'DLC_PLUGIN_FILE', __FILE__ );
 define( 'DLC_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'DLC_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
-define( 'DLC_DB_VERSION', '1.0.0' );
+define( 'DLC_DB_VERSION', '1.1.0' );
 
 require_once DLC_PLUGIN_DIR . 'includes/class-dlc-database.php';
 require_once DLC_PLUGIN_DIR . 'includes/class-dlc-scanner.php';
@@ -85,18 +85,27 @@ final class DLC_Plugin {
 	 */
 	private static function set_default_options() {
 		if ( false === get_option( 'dlc_settings' ) ) {
-			add_option(
-				'dlc_settings',
-				array(
-					'post_types'     => array( 'post', 'page' ),
-					'timeout'        => 10,
-					'check_internal' => 1,
-					'check_external' => 1,
-					'email_notify'   => 0,
-					'notify_email'   => get_option( 'admin_email' ),
-				)
-			);
+			add_option( 'dlc_settings', self::get_default_settings() );
 		}
+	}
+
+	/**
+	 * Default plugin settings.
+	 *
+	 * @return array
+	 */
+	public static function get_default_settings() {
+		return array(
+			'post_types'      => array( 'post', 'page' ),
+			'scan_excerpts'   => 1,
+			'scan_menus'      => 1,
+			'timeout'         => 10,
+			'check_internal'  => 1,
+			'check_external'  => 1,
+			'ignored_domains' => array(),
+			'email_notify'    => 0,
+			'notify_email'    => get_option( 'admin_email' ),
+		);
 	}
 
 	/**
@@ -105,21 +114,61 @@ final class DLC_Plugin {
 	 * @return array
 	 */
 	public static function get_settings() {
-		$defaults = array(
-			'post_types'     => array( 'post', 'page' ),
-			'timeout'        => 10,
-			'check_internal' => 1,
-			'check_external' => 1,
-			'email_notify'   => 0,
-			'notify_email'   => get_option( 'admin_email' ),
-		);
-
-		$saved = get_option( 'dlc_settings', array() );
+		$defaults = self::get_default_settings();
+		$saved    = get_option( 'dlc_settings', array() );
 		if ( ! is_array( $saved ) ) {
 			$saved = array();
 		}
 
-		return wp_parse_args( $saved, $defaults );
+		$merged = wp_parse_args( $saved, $defaults );
+		if ( ! is_array( $merged['ignored_domains'] ) ) {
+			$merged['ignored_domains'] = self::parse_ignored_domains( (string) $merged['ignored_domains'] );
+		}
+
+		return $merged;
+	}
+
+	/**
+	 * Parse and normalize a domain ignore list from textarea input or array.
+	 *
+	 * @param string|array $raw Raw domain lines or array.
+	 * @return string[] Normalized unique domain patterns.
+	 */
+	public static function parse_ignored_domains( $raw ) {
+		$lines = is_array( $raw ) ? $raw : preg_split( '/\r\n|\r|\n/', (string) $raw );
+		if ( ! is_array( $lines ) ) {
+			return array();
+		}
+
+		$domains = array();
+		foreach ( $lines as $line ) {
+			$line = strtolower( trim( (string) $line ) );
+			if ( '' === $line || 0 === strpos( $line, '#' ) ) {
+				continue;
+			}
+
+			// Extract host if a full URL was pasted.
+			if ( false !== strpos( $line, '://' ) ) {
+				$host = wp_parse_url( $line, PHP_URL_HOST );
+				$line = $host ? strtolower( (string) $host ) : '';
+			} else {
+				// Strip any accidental trailing path or port.
+				$wildcard = ( 0 === strpos( $line, '*.' ) );
+				$clean    = $wildcard ? substr( $line, 2 ) : $line;
+				$clean    = explode( '/', $clean, 2 )[0];
+				$clean    = explode( ':', $clean, 2 )[0];
+				$line     = $wildcard ? '*.' . $clean : $clean;
+			}
+
+			$line = trim( $line, " \t\n\r\0\x0B." );
+			if ( '' !== $line && preg_match( '/^(\*\.)?[a-z0-9.-]+\.[a-z]{2,}$/i', $line ) ) {
+				$domains[ $line ] = $line;
+			} elseif ( '' !== $line && 'localhost' === $line ) {
+				$domains[ $line ] = $line;
+			}
+		}
+
+		return array_values( $domains );
 	}
 }
 
