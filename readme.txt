@@ -1,5 +1,5 @@
 === Dead Link Checker & Replacer ===
-Contributors: marcus
+Author: Marcus Hazel-McGown - MM0ZIF - https://mm0zif.radio
 Tags: broken links, dead links, link checker, 404, url replacer
 Requires at least: 5.8
 Tested up to: 6.7
