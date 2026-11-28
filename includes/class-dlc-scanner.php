@@ -10,11 +10,30 @@ if ( ! defined( 'ABSPATH' ) ) {
 class DLC_Scanner {
 
 	/**
+	 * Check result states.
+	 *
+	 * ok        - reachable.
+	 * broken    - confirmed dead (HTTP 404/410 or the domain does not resolve).
+	 * uncertain - could not be confirmed either way (403, 429, 5xx, timeouts, TLS errors...).
+	 *             Many sites block automated requests, so these are listed for manual review only.
+	 */
+	const STATE_OK        = 'ok';
+	const STATE_BROKEN    = 'broken';
+	const STATE_UNCERTAIN = 'uncertain';
+
+	/**
 	 * In-memory URL check cache for the current request/batch.
 	 *
 	 * @var array<string, array>
 	 */
 	private static $url_cache = array();
+
+	/**
+	 * Token identifying the current scan run. Cached results are only shared within one scan.
+	 *
+	 * @var string|null
+	 */
+	private static $scan_token = null;
 
 	/**
 	 * Get all published post IDs matching configured post types.
@@ -113,9 +132,15 @@ class DLC_Scanner {
 	 * @return array Updated scan state and progress info.
 	 */
 	public static function run_batch( $offset = 0, $batch_size = 10, array $state = array() ) {
+		$offset = max( 0, absint( $offset ) );
+
+		// A new scan starts at offset 0: invalidate every cached URL result from the previous scan.
+		if ( 0 === $offset ) {
+			self::start_new_scan();
+		}
+
 		$targets = self::get_scannable_targets();
 		$total   = count( $targets );
-		$offset  = max( 0, absint( $offset ) );
 		$batch   = array_slice( $targets, $offset, max( 1, absint( $batch_size ) ) );
 
 		$links_checked = absint( $state['links_checked'] ?? 0 );
@@ -255,8 +280,11 @@ class DLC_Scanner {
 			++$checked;
 			$status = self::check_url( $resolved_url, (int) $settings['timeout'] );
 
-			if ( $status['is_broken'] ) {
-				++$broken;
+			if ( self::STATE_OK !== $status['state'] ) {
+				// Only confirmed-dead links count towards the "broken found" total.
+				if ( self::STATE_BROKEN === $status['state'] ) {
+					++$broken;
+				}
 				$still_broken_hashes[] = md5( $resolved_url );
 
 				DLC_Database::upsert_broken_link(
@@ -268,6 +296,7 @@ class DLC_Scanner {
 						'anchor_text'   => $link['anchor_text'],
 						'http_code'     => $status['http_code'],
 						'error_message' => $status['error_message'],
+						'status'        => $status['state'],
 					)
 				);
 			}
@@ -334,8 +363,8 @@ class DLC_Scanner {
 		$still_broken_hashes = array();
 		$broken              = 0;
 
-		if ( $status['is_broken'] ) {
-			$broken                = 1;
+		if ( self::STATE_OK !== $status['state'] ) {
+			$broken                = ( self::STATE_BROKEN === $status['state'] ) ? 1 : 0;
 			$still_broken_hashes[] = md5( $resolved );
 
 			DLC_Database::upsert_broken_link(
@@ -347,6 +376,7 @@ class DLC_Scanner {
 					'anchor_text'   => wp_strip_all_tags( (string) ( $item->title ?? '' ) ),
 					'http_code'     => $status['http_code'],
 					'error_message' => $status['error_message'],
+					'status'        => $status['state'],
 				)
 			);
 		}
@@ -586,19 +616,79 @@ class DLC_Scanner {
 	}
 
 	/**
-	 * Check whether a URL is reachable or broken.
+	 * Begin a new scan run: results cached by earlier scans are no longer used.
+	 */
+	public static function start_new_scan() {
+		self::$url_cache  = array();
+		self::$scan_token = wp_generate_password( 10, false );
+		update_option( 'dlc_scan_token', self::$scan_token, false );
+	}
+
+	/**
+	 * Transient key for a URL's cached result within the current scan run.
+	 *
+	 * @param string $url URL.
+	 * @return string
+	 */
+	private static function cache_key( $url ) {
+		if ( null === self::$scan_token ) {
+			self::$scan_token = (string) get_option( 'dlc_scan_token', '' );
+		}
+		return 'dlc_u_' . md5( self::$scan_token . '|' . $url );
+	}
+
+	/**
+	 * Check whether a URL is reachable, confirmed dead, or uncertain.
+	 *
+	 * Results are cached for the duration of one scan run (in memory and in a short-lived transient),
+	 * so a URL that appears in many posts is only requested once even across separate AJAX/cron batches.
 	 *
 	 * @param string $url     Absolute HTTP(S) URL.
 	 * @param int    $timeout Request timeout in seconds.
-	 * @return array{is_broken: bool, http_code: int, error_message: string}
+	 * @param bool   $force   Bypass the cache (used for manual rechecks and replacement-URL verification).
+	 * @return array{state: string, is_broken: bool, http_code: int, error_message: string}
+	 *         'is_broken' is true only for the confirmed-dead state, kept for backwards compatibility.
 	 */
-	public static function check_url( $url, $timeout = 10 ) {
-		if ( isset( self::$url_cache[ $url ] ) ) {
-			return self::$url_cache[ $url ];
+	public static function check_url( $url, $timeout = 10, $force = false ) {
+		if ( ! $force ) {
+			if ( isset( self::$url_cache[ $url ] ) ) {
+				return self::$url_cache[ $url ];
+			}
+
+			$cached = get_transient( self::cache_key( $url ) );
+			if ( is_array( $cached ) && isset( $cached['state'] ) ) {
+				self::$url_cache[ $url ] = $cached;
+				return $cached;
+			}
 		}
 
 		$timeout = max( 3, min( 30, absint( $timeout ) ) );
+		$result  = self::perform_check( $url, $timeout );
 
+		// One quick retry for failures that are plausibly transient (connection errors, timeouts, 5xx).
+		// 403/429/404 etc. are not retried: the answer will not change.
+		if ( self::STATE_UNCERTAIN === $result['state'] && ( 0 === $result['http_code'] || $result['http_code'] >= 500 ) ) {
+			$delay_ms = (int) apply_filters( 'dlc_retry_delay_ms', 1500, $url );
+			if ( $delay_ms > 0 ) {
+				usleep( min( 5000, $delay_ms ) * 1000 );
+			}
+			$result = self::perform_check( $url, $timeout );
+		}
+
+		self::$url_cache[ $url ] = $result;
+		set_transient( self::cache_key( $url ), $result, (int) apply_filters( 'dlc_cache_ttl', 2 * HOUR_IN_SECONDS, $url ) );
+
+		return $result;
+	}
+
+	/**
+	 * Perform the actual HTTP request(s) for a URL and classify the outcome.
+	 *
+	 * @param string $url     Absolute HTTP(S) URL.
+	 * @param int    $timeout Request timeout in seconds (already clamped).
+	 * @return array{state: string, is_broken: bool, http_code: int, error_message: string}
+	 */
+	private static function perform_check( $url, $timeout ) {
 		$request_args = apply_filters(
 			'dlc_request_args',
 			array(
@@ -633,39 +723,69 @@ class DLC_Scanner {
 			if ( $site_host && $link_host === $site_host ) {
 				$matched_post_id = url_to_postid( $url );
 				if ( $matched_post_id > 0 && 'publish' === get_post_status( $matched_post_id ) ) {
-					$result                  = array(
-						'is_broken'     => false,
-						'http_code'     => 200,
-						'error_message' => '',
-					);
-					self::$url_cache[ $url ] = $result;
-					return $result;
+					return self::build_result( self::STATE_OK, 200, '' );
 				}
 			}
 		}
 
+		return self::classify_response( $response );
+	}
+
+	/**
+	 * Turn an HTTP API response into a result array.
+	 *
+	 * @param array|WP_Error $response Response from wp_remote_*.
+	 * @return array{state: string, is_broken: bool, http_code: int, error_message: string}
+	 */
+	private static function classify_response( $response ) {
 		if ( is_wp_error( $response ) ) {
-			$result = array(
-				'is_broken'     => true,
-				'http_code'     => 0,
-				'error_message' => $response->get_error_message(),
+			$message = $response->get_error_message();
+
+			// A domain that does not resolve is as good as dead; other transport errors
+			// (timeouts, TLS handshake problems, resets) are inconclusive.
+			$is_dns_failure = (bool) preg_match(
+				'/could not resolve host|name or service not known|getaddrinfo|no such host|curl error 6\\b/i',
+				$message
 			);
-		} elseif ( $code >= 400 || $code < 100 ) {
-			$message = wp_remote_retrieve_response_message( $response );
-			$result  = array(
-				'is_broken'     => true,
-				'http_code'     => $code,
-				'error_message' => $message ? $message : sprintf( 'HTTP %d', $code ),
-			);
-		} else {
-			$result = array(
-				'is_broken'     => false,
-				'http_code'     => $code,
-				'error_message' => '',
+
+			return self::build_result(
+				$is_dns_failure ? self::STATE_BROKEN : self::STATE_UNCERTAIN,
+				0,
+				$message
 			);
 		}
 
-		self::$url_cache[ $url ] = $result;
-		return $result;
+		$code = (int) wp_remote_retrieve_response_code( $response );
+
+		if ( $code >= 100 && $code < 400 ) {
+			return self::build_result( self::STATE_OK, $code, '' );
+		}
+
+		$message = wp_remote_retrieve_response_message( $response );
+		if ( ! $message ) {
+			$message = sprintf( 'HTTP %d', $code );
+		}
+
+		// Only "not found" and "gone" are definitive. 401/403/429/5xx and odd codes need a human.
+		$state = in_array( $code, array( 404, 410 ), true ) ? self::STATE_BROKEN : self::STATE_UNCERTAIN;
+
+		return self::build_result( $state, $code, $message );
+	}
+
+	/**
+	 * Build a normalized check result.
+	 *
+	 * @param string $state         One of the STATE_* constants.
+	 * @param int    $http_code     HTTP status code (0 when no response).
+	 * @param string $error_message Human-readable detail.
+	 * @return array{state: string, is_broken: bool, http_code: int, error_message: string}
+	 */
+	private static function build_result( $state, $http_code, $error_message ) {
+		return array(
+			'state'         => $state,
+			'is_broken'     => ( self::STATE_BROKEN === $state ),
+			'http_code'     => (int) $http_code,
+			'error_message' => (string) $error_message,
+		);
 	}
 }

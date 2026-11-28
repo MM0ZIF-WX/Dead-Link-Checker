@@ -12,9 +12,20 @@ class DLC_Database {
 	/**
 	 * Allowed link record statuses.
 	 */
-	const STATUS_BROKEN  = 'broken';
-	const STATUS_FIXED   = 'fixed';
-	const STATUS_IGNORED = 'ignored';
+	const STATUS_BROKEN    = 'broken';
+	const STATUS_UNCERTAIN = 'uncertain';
+	const STATUS_FIXED     = 'fixed';
+	const STATUS_IGNORED   = 'ignored';
+
+	/**
+	 * Minimum seconds between two scans before a repeat failure counts as a new "consecutive" failure.
+	 */
+	const FAIL_COUNT_INTERVAL = 6 * HOUR_IN_SECONDS;
+
+	/**
+	 * Consecutive failing scans required before a confirmed-broken link is included in an email alert.
+	 */
+	const NOTIFY_AFTER_FAILURES = 2;
 
 	/**
 	 * Allowed source types.
@@ -25,9 +36,11 @@ class DLC_Database {
 
 	/**
 	 * Initialize hooks (handles DB upgrades if needed).
+	 *
+	 * Runs on 'init' rather than 'admin_init' so WP-Cron scans never hit a table that is missing new columns.
 	 */
 	public static function init() {
-		add_action( 'admin_init', array( __CLASS__, 'maybe_upgrade_db' ) );
+		add_action( 'init', array( __CLASS__, 'maybe_upgrade_db' ), 5 );
 	}
 
 	/**
@@ -92,6 +105,8 @@ class DLC_Database {
 			http_code smallint(5) unsigned NOT NULL DEFAULT 0,
 			error_message varchar(255) NOT NULL DEFAULT '',
 			status varchar(20) NOT NULL DEFAULT 'broken',
+			fail_count tinyint(3) unsigned NOT NULL DEFAULT 1,
+			notified tinyint(1) unsigned NOT NULL DEFAULT 0,
 			replaced_with text NULL,
 			last_checked datetime NOT NULL,
 			created_at datetime NOT NULL,
@@ -131,7 +146,7 @@ class DLC_Database {
 
 		$existing = $wpdb->get_row(
 			$wpdb->prepare(
-				"SELECT id, status FROM {$table} WHERE post_id = %d AND source_type = %s AND url_hash = %s",
+				"SELECT id, status, fail_count, last_checked FROM {$table} WHERE post_id = %d AND source_type = %s AND url_hash = %s",
 				$post_id,
 				$source_type,
 				$url_hash
@@ -141,6 +156,12 @@ class DLC_Database {
 		$anchor_text   = wp_strip_all_tags( (string) ( $data['anchor_text'] ?? '' ) );
 		$http_code     = absint( $data['http_code'] ?? 0 );
 		$error_message = sanitize_text_field( (string) ( $data['error_message'] ?? '' ) );
+		$count_failure = ! isset( $data['count_failure'] ) || ! empty( $data['count_failure'] );
+
+		// Only broken/uncertain are valid for an upsert from a scan; anything else defaults to broken.
+		$data['status'] = in_array( $data['status'] ?? self::STATUS_BROKEN, array( self::STATUS_BROKEN, self::STATUS_UNCERTAIN ), true )
+			? ( $data['status'] ?? self::STATUS_BROKEN )
+			: self::STATUS_BROKEN;
 
 		if ( $existing ) {
 			// Preserve 'ignored' status across automatic scans unless explicitly requested.
@@ -148,21 +169,41 @@ class DLC_Database {
 				? self::STATUS_IGNORED
 				: ( $data['status'] ?? self::STATUS_BROKEN );
 
-			$wpdb->update(
-				$table,
-				array(
-					'url'           => $url,
-					'raw_url'       => $raw_url,
-					'anchor_text'   => $anchor_text,
-					'http_code'     => $http_code,
-					'error_message' => $error_message,
-					'status'        => $new_status,
-					'last_checked'  => $now,
-				),
-				array( 'id' => (int) $existing->id ),
-				array( '%s', '%s', '%s', '%d', '%s', '%s', '%s' ),
-				array( '%d' )
+			$fail_count = max( 1, (int) $existing->fail_count );
+			$notified   = null;
+
+			if ( self::STATUS_FIXED === $existing->status ) {
+				// Re-broken after being fixed: start counting again and allow a fresh alert.
+				$fail_count = 1;
+				$notified   = 0;
+			} elseif ( $count_failure ) {
+				// Only count a repeat failure if enough time has passed since the previous check,
+				// so manual re-scans and rechecks do not inflate the "consecutive scans" counter.
+				$last_ts = strtotime( (string) $existing->last_checked );
+				$now_ts  = strtotime( $now );
+				if ( $last_ts && $now_ts && ( $now_ts - $last_ts ) >= self::FAIL_COUNT_INTERVAL ) {
+					$fail_count = min( 250, $fail_count + 1 );
+				}
+			}
+
+			$update  = array(
+				'url'           => $url,
+				'raw_url'       => $raw_url,
+				'anchor_text'   => $anchor_text,
+				'http_code'     => $http_code,
+				'error_message' => $error_message,
+				'status'        => $new_status,
+				'fail_count'    => $fail_count,
+				'last_checked'  => $now,
 			);
+			$formats = array( '%s', '%s', '%s', '%d', '%s', '%s', '%d', '%s' );
+
+			if ( null !== $notified ) {
+				$update['notified'] = $notified;
+				$formats[]          = '%d';
+			}
+
+			$wpdb->update( $table, $update, array( 'id' => (int) $existing->id ), $formats, array( '%d' ) );
 
 			return (int) $existing->id;
 		}
@@ -178,11 +219,13 @@ class DLC_Database {
 				'anchor_text'   => $anchor_text,
 				'http_code'     => $http_code,
 				'error_message' => $error_message,
-				'status'        => $data['status'] ?? self::STATUS_BROKEN,
+				'status'        => $data['status'],
+				'fail_count'    => 1,
+				'notified'      => 0,
 				'last_checked'  => $now,
 				'created_at'    => $now,
 			),
-			array( '%d', '%s', '%s', '%s', '%s', '%s', '%d', '%s', '%s', '%s', '%s' )
+			array( '%d', '%s', '%s', '%s', '%s', '%s', '%d', '%s', '%s', '%d', '%d', '%s', '%s' )
 		);
 
 		return $inserted ? (int) $wpdb->insert_id : false;
@@ -205,22 +248,23 @@ class DLC_Database {
 		if ( empty( $still_broken_hashes ) ) {
 			$wpdb->query(
 				$wpdb->prepare(
-					"DELETE FROM {$table} WHERE post_id = %d AND source_type = %s AND status = %s",
+					"DELETE FROM {$table} WHERE post_id = %d AND source_type = %s AND status IN (%s, %s)",
 					$post_id,
 					$source_type,
-					self::STATUS_BROKEN
+					self::STATUS_BROKEN,
+					self::STATUS_UNCERTAIN
 				)
 			);
 			return;
 		}
 
 		$placeholders = implode( ',', array_fill( 0, count( $still_broken_hashes ), '%s' ) );
-		$params       = array_merge( array( $post_id, $source_type, self::STATUS_BROKEN ), $still_broken_hashes );
+		$params       = array_merge( array( $post_id, $source_type, self::STATUS_BROKEN, self::STATUS_UNCERTAIN ), $still_broken_hashes );
 
 		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 		$wpdb->query(
 			$wpdb->prepare(
-				"DELETE FROM {$table} WHERE post_id = %d AND source_type = %s AND status = %s AND url_hash NOT IN ({$placeholders})",
+				"DELETE FROM {$table} WHERE post_id = %d AND source_type = %s AND status IN (%s, %s) AND url_hash NOT IN ({$placeholders})",
 				$params
 			)
 		);
@@ -248,8 +292,9 @@ class DLC_Database {
 		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 		$rows = $wpdb->get_results(
 			$wpdb->prepare(
-				"SELECT id, url FROM {$table} WHERE status = %s",
-				self::STATUS_BROKEN
+				"SELECT id, url FROM {$table} WHERE status IN (%s, %s)",
+				self::STATUS_BROKEN,
+				self::STATUS_UNCERTAIN
 			)
 		);
 
@@ -331,7 +376,7 @@ class DLC_Database {
 		$where  = array( '1=1' );
 		$params = array();
 
-		$allowed_statuses = array( self::STATUS_BROKEN, self::STATUS_FIXED, self::STATUS_IGNORED );
+		$allowed_statuses = array( self::STATUS_BROKEN, self::STATUS_UNCERTAIN, self::STATUS_FIXED, self::STATUS_IGNORED );
 		if ( ! empty( $args['status'] ) && in_array( $args['status'], $allowed_statuses, true ) ) {
 			$where[]  = 'l.status = %s';
 			$params[] = $args['status'];
@@ -390,7 +435,7 @@ class DLC_Database {
 	/**
 	 * Count records per status.
 	 *
-	 * @return array{broken: int, fixed: int, ignored: int, all: int}
+	 * @return array{broken: int, uncertain: int, fixed: int, ignored: int, all: int}
 	 */
 	public static function get_status_counts() {
 		global $wpdb;
@@ -401,10 +446,11 @@ class DLC_Database {
 		);
 
 		$counts = array(
-			self::STATUS_BROKEN  => 0,
-			self::STATUS_FIXED   => 0,
-			self::STATUS_IGNORED => 0,
-			'all'                => 0,
+			self::STATUS_BROKEN    => 0,
+			self::STATUS_UNCERTAIN => 0,
+			self::STATUS_FIXED     => 0,
+			self::STATUS_IGNORED   => 0,
+			'all'                  => 0,
 		);
 
 		if ( $rows ) {
@@ -434,7 +480,7 @@ class DLC_Database {
 			return 0;
 		}
 
-		$allowed = array( self::STATUS_BROKEN, self::STATUS_FIXED, self::STATUS_IGNORED );
+		$allowed = array( self::STATUS_BROKEN, self::STATUS_UNCERTAIN, self::STATUS_FIXED, self::STATUS_IGNORED );
 		if ( ! in_array( $status, $allowed, true ) ) {
 			return 0;
 		}
@@ -522,13 +568,70 @@ class DLC_Database {
 		global $wpdb;
 		$table = self::get_table_name();
 
-		$wpdb->delete(
-			$table,
-			array(
-				'source_type' => sanitize_key( $source_type ),
-				'status'      => self::STATUS_BROKEN,
-			),
-			array( '%s', '%s' )
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$wpdb->query(
+			$wpdb->prepare(
+				"DELETE FROM {$table} WHERE source_type = %s AND status IN (%s, %s)",
+				sanitize_key( $source_type ),
+				self::STATUS_BROKEN,
+				self::STATUS_UNCERTAIN
+			)
+		);
+	}
+
+	/**
+	 * Get confirmed-broken links that have failed on enough consecutive scans and have not been emailed yet.
+	 *
+	 * Only 'broken' (404/410/DNS failure) records qualify; 'uncertain' records never trigger email.
+	 *
+	 * @param int $limit Maximum rows to return.
+	 * @return object[] Rows with post_title joined in.
+	 */
+	public static function get_pending_notifications( $limit = 500 ) {
+		global $wpdb;
+
+		$table     = self::get_table_name();
+		$posts     = $wpdb->posts;
+		$threshold = max( 1, (int) apply_filters( 'dlc_notify_after_failures', self::NOTIFY_AFTER_FAILURES ) );
+
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$rows = $wpdb->get_results(
+			$wpdb->prepare(
+				"SELECT l.id, l.url, l.http_code, l.error_message, l.source_type, l.post_id, p.post_title
+				FROM {$table} l
+				LEFT JOIN {$posts} p ON l.post_id = p.ID
+				WHERE l.status = %s AND l.notified = 0 AND l.fail_count >= %d
+				ORDER BY l.id ASC
+				LIMIT %d",
+				self::STATUS_BROKEN,
+				$threshold,
+				max( 1, absint( $limit ) )
+			)
+		);
+
+		return $rows ? $rows : array();
+	}
+
+	/**
+	 * Flag records as already included in an email alert.
+	 *
+	 * @param int[] $ids Record IDs.
+	 * @return int Rows updated.
+	 */
+	public static function mark_notified( array $ids ) {
+		global $wpdb;
+
+		$ids = array_filter( array_map( 'absint', $ids ) );
+		if ( empty( $ids ) ) {
+			return 0;
+		}
+
+		$table        = self::get_table_name();
+		$placeholders = implode( ',', array_fill( 0, count( $ids ), '%d' ) );
+
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		return (int) $wpdb->query(
+			$wpdb->prepare( "UPDATE {$table} SET notified = 1 WHERE id IN ({$placeholders})", $ids )
 		);
 	}
 }

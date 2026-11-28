@@ -206,7 +206,11 @@
 						});
 					} else {
 						var badgeText = data.http_code ? 'HTTP ' + data.http_code : 'Unreachable';
-						$row.find('.dlc-badge').text(badgeText);
+						var isUncertain = data.state === 'uncertain';
+						$row.find('.dlc-badge')
+							.removeClass('dlc-badge-error dlc-badge-uncertain')
+							.addClass(isUncertain ? 'dlc-badge-uncertain' : 'dlc-badge-error')
+							.text(badgeText);
 						$row.find('.dlc-error-detail').text(data.error_message || '');
 						$btn.prop('disabled', false).text(originalText);
 					}

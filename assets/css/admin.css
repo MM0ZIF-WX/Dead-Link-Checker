@@ -172,6 +172,12 @@
 	border: 1px solid #f0b8b9;
 }
 
+.dlc-badge-uncertain {
+	background: #fcf9e8;
+	color: #755100;
+	border: 1px solid #dba617;
+}
+
 .dlc-badge-fixed {
 	background: #edfaef;
 	color: #007017;

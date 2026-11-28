@@ -337,7 +337,7 @@ class DLC_Admin {
 
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
 		$status = isset( $_GET['status'] ) ? sanitize_key( wp_unslash( $_GET['status'] ) ) : DLC_Database::STATUS_BROKEN;
-		if ( ! in_array( $status, array( DLC_Database::STATUS_BROKEN, DLC_Database::STATUS_FIXED, DLC_Database::STATUS_IGNORED, 'all' ), true ) ) {
+		if ( ! in_array( $status, array( DLC_Database::STATUS_BROKEN, DLC_Database::STATUS_UNCERTAIN, DLC_Database::STATUS_FIXED, DLC_Database::STATUS_IGNORED, 'all' ), true ) ) {
 			$status = DLC_Database::STATUS_BROKEN;
 		}
 
@@ -366,6 +366,12 @@ class DLC_Admin {
 					<span class="dlc-stat-label"><?php esc_html_e( 'Broken Links', 'dead-link-checker' ); ?></span>
 					<strong class="dlc-stat-value <?php echo $counts['broken'] > 0 ? 'dlc-text-danger' : 'dlc-text-ok'; ?>">
 						<?php echo esc_html( number_format_i18n( $counts['broken'] ) ); ?>
+					</strong>
+				</div>
+				<div class="dlc-stat">
+					<span class="dlc-stat-label"><?php esc_html_e( 'Needs Review', 'dead-link-checker' ); ?></span>
+					<strong class="dlc-stat-value">
+						<?php echo esc_html( number_format_i18n( $counts[ DLC_Database::STATUS_UNCERTAIN ] ) ); ?>
 					</strong>
 				</div>
 				<div class="dlc-stat">
@@ -410,10 +416,11 @@ class DLC_Admin {
 			<ul class="subsubsub">
 				<?php
 				$tabs = array(
-					DLC_Database::STATUS_BROKEN  => __( 'Broken', 'dead-link-checker' ),
-					DLC_Database::STATUS_FIXED   => __( 'Fixed', 'dead-link-checker' ),
-					DLC_Database::STATUS_IGNORED => __( 'Ignored', 'dead-link-checker' ),
-					'all'                        => __( 'All', 'dead-link-checker' ),
+					DLC_Database::STATUS_BROKEN    => __( 'Broken', 'dead-link-checker' ),
+					DLC_Database::STATUS_UNCERTAIN => __( 'Needs review', 'dead-link-checker' ),
+					DLC_Database::STATUS_FIXED     => __( 'Fixed', 'dead-link-checker' ),
+					DLC_Database::STATUS_IGNORED   => __( 'Ignored', 'dead-link-checker' ),
+					'all'                          => __( 'All', 'dead-link-checker' ),
 				);
 				$tab_links = array();
 				foreach ( $tabs as $tab_key => $tab_label ) {
@@ -514,6 +521,10 @@ class DLC_Admin {
 		$badge_class = 'dlc-badge-error';
 		$badge_label = $item->http_code ? sprintf( 'HTTP %d', (int) $item->http_code ) : __( 'Unreachable', 'dead-link-checker' );
 
+		if ( DLC_Database::STATUS_UNCERTAIN === $item->status ) {
+			$badge_class = 'dlc-badge-uncertain';
+		}
+
 		if ( DLC_Database::STATUS_FIXED === $item->status ) {
 			$badge_class = 'dlc-badge-fixed';
 			$badge_label = __( 'Fixed', 'dead-link-checker' );
@@ -568,6 +579,11 @@ class DLC_Admin {
 						</span>
 						<?php if ( ! empty( $item->error_message ) && DLC_Database::STATUS_FIXED !== $item->status ) : ?>
 							<span class="dlc-error-detail"><?php echo esc_html( $item->error_message ); ?></span>
+						<?php endif; ?>
+						<?php if ( DLC_Database::STATUS_UNCERTAIN === $item->status ) : ?>
+							<span class="dlc-error-detail dlc-uncertain-hint">
+								<?php esc_html_e( 'Could not be confirmed. The site may be blocking automated checks, so open the link to verify.', 'dead-link-checker' ); ?>
+							</span>
 						<?php endif; ?>
 					</div>
 					<?php if ( DLC_Database::STATUS_FIXED === $item->status && ! empty( $item->replaced_with ) ) : ?>
@@ -912,12 +928,15 @@ class DLC_Admin {
 		}
 
 		$settings = DLC_Plugin::get_settings();
-		$status   = DLC_Scanner::check_url( $record->url, (int) $settings['timeout'] );
 
-		if ( ! $status['is_broken'] ) {
+		// A manual recheck is always a live request and never counts as another "consecutive failing scan".
+		$status = DLC_Scanner::check_url( $record->url, (int) $settings['timeout'], true );
+
+		if ( DLC_Scanner::STATE_OK === $status['state'] ) {
 			DLC_Database::delete_links( array( $link_id ) );
 			return array(
 				'is_broken' => false,
+				'state'     => DLC_Scanner::STATE_OK,
 				'http_code' => $status['http_code'],
 			);
 		}
@@ -931,11 +950,14 @@ class DLC_Admin {
 				'anchor_text'   => $record->anchor_text,
 				'http_code'     => $status['http_code'],
 				'error_message' => $status['error_message'],
+				'status'        => $status['state'],
+				'count_failure' => false,
 			)
 		);
 
 		return array(
 			'is_broken'     => true,
+			'state'         => $status['state'],
 			'http_code'     => $status['http_code'],
 			'error_message' => $status['error_message'],
 		);

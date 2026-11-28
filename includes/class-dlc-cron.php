@@ -132,7 +132,10 @@ class DLC_Cron {
 	}
 
 	/**
-	 * Send email alert if configured and broken links exist.
+	 * Send an email alert listing links that are newly confirmed broken.
+	 *
+	 * A link is only emailed once, and only after it has failed on at least two separate scans
+	 * (see DLC_Database::NOTIFY_AFTER_FAILURES). "Needs review" (uncertain) links never trigger email.
 	 */
 	private static function maybe_send_notification() {
 		$settings = DLC_Plugin::get_settings();
@@ -140,9 +143,8 @@ class DLC_Cron {
 			return;
 		}
 
-		$counts = DLC_Database::get_status_counts();
-		$broken = (int) $counts[ DLC_Database::STATUS_BROKEN ];
-		if ( $broken <= 0 ) {
+		$pending = DLC_Database::get_pending_notifications( 500 );
+		if ( empty( $pending ) ) {
 			return;
 		}
 
@@ -151,22 +153,47 @@ class DLC_Cron {
 			$to = get_option( 'admin_email' );
 		}
 
+		$total     = count( $pending );
 		$site_name = wp_specialchars_decode( get_option( 'blogname' ), ENT_QUOTES );
 		$subject   = sprintf(
 			/* translators: 1: Site name, 2: Broken link count */
-			__( '[%1$s] %2$d broken link(s) detected', 'dead-link-checker' ),
+			_n( '[%1$s] %2$d new broken link detected', '[%1$s] %2$d new broken links detected', $total, 'dead-link-checker' ),
 			$site_name,
-			$broken
+			$total
 		);
+
+		$lines = array();
+		foreach ( array_slice( $pending, 0, 25 ) as $row ) {
+			if ( DLC_Database::SOURCE_MENU === $row->source_type ) {
+				$where = __( 'Navigation menu', 'dead-link-checker' );
+			} else {
+				$where = $row->post_title ? wp_strip_all_tags( $row->post_title ) : __( '(untitled)', 'dead-link-checker' );
+			}
+
+			$detail  = $row->http_code ? 'HTTP ' . (int) $row->http_code : wp_strip_all_tags( (string) $row->error_message );
+			$lines[] = sprintf( '- %1$s (%2$s) - %3$s', $row->url, $detail, $where );
+		}
+
+		if ( $total > count( $lines ) ) {
+			$lines[] = sprintf(
+				/* translators: %d: number of additional links not listed */
+				__( '...and %d more.', 'dead-link-checker' ),
+				$total - count( $lines )
+			);
+		}
 
 		$admin_url = admin_url( 'admin.php?page=dead-link-checker' );
 		$body      = sprintf(
-			/* translators: 1: Broken link count, 2: Admin dashboard URL */
-			__( "The 24-hour Dead Link Checker scan found %1\$d broken link(s) on your site.\n\nReview and update them here:\n%2\$s", 'dead-link-checker' ),
-			$broken,
+			/* translators: 1: Broken link count, 2: List of links, 3: Admin dashboard URL */
+			__( "The Dead Link Checker confirmed %1\$d new broken link(s) on your site (each failed on at least two separate scans):\n\n%2\$s\n\nReview and update them here:\n%3\$s", 'dead-link-checker' ),
+			$total,
+			implode( "\n", $lines ),
 			$admin_url
 		);
 
-		wp_mail( $to, $subject, $body );
+		// Mark as notified only if the mail was handed off, so a failed send is retried after the next scan.
+		if ( wp_mail( $to, $subject, $body ) ) {
+			DLC_Database::mark_notified( wp_list_pluck( $pending, 'id' ) );
+		}
 	}
 }

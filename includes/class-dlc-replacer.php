@@ -66,8 +66,13 @@ class DLC_Replacer {
 			$resolved_check = DLC_Scanner::normalize_and_resolve_url( $clean_new_url, home_url( '/' ) );
 			if ( $resolved_check ) {
 				$settings = DLC_Plugin::get_settings();
-				$check    = DLC_Scanner::check_url( $resolved_check, (int) $settings['timeout'] );
-				if ( $check['is_broken'] ) {
+
+				// Always a live request: a cached result must never approve a replacement URL.
+				$check = DLC_Scanner::check_url( $resolved_check, (int) $settings['timeout'], true );
+
+				// Only block on a confirmed-dead URL. A 403/429/timeout is inconclusive (the site may just
+				// be blocking automated checks), so the replacement is allowed.
+				if ( DLC_Scanner::STATE_BROKEN === $check['state'] ) {
 					return new WP_Error(
 						'new_url_broken',
 						sprintf(
