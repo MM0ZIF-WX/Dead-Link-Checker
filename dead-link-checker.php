@@ -3,7 +3,7 @@
  * Plugin Name:       Dead Link Checker & Replacer
  * Plugin URI:        https://github.com/MM0ZIF-WX/Dead-Link-Checker
  * Description:       Automatically scans your WordPress content every 24 hours for broken links, lists all dead links found, and lets you update them to a new URL directly from the dashboard.
- * Version:           1.2.0
+ * Version:           1.2.1
  * Requires at least: 5.8
  * Requires PHP:      7.4
  * Author:            Marcus Hazel-McGown - MM0ZIF.
@@ -16,11 +16,11 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'DLC_VERSION', '1.2.0' );
+define( 'DLC_VERSION', '1.2.1' );
 define( 'DLC_PLUGIN_FILE', __FILE__ );
 define( 'DLC_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'DLC_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
-define( 'DLC_DB_VERSION', '1.2.0' );
+define( 'DLC_DB_VERSION', '1.2.1' );
 
 require_once DLC_PLUGIN_DIR . 'includes/class-dlc-database.php';
 require_once DLC_PLUGIN_DIR . 'includes/class-dlc-scanner.php';

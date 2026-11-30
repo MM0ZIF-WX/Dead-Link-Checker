@@ -137,6 +137,13 @@
 					}
 
 					var data = response.data;
+
+					if (data.posts_updated === 0 && data.warnings && data.warnings.length) {
+						$feedback.removeClass('is-success').addClass('is-error').text(data.warnings.join(' '));
+						$btn.prop('disabled', false).text(originalLabel);
+						return;
+					}
+
 					$feedback.removeClass('is-error').addClass('is-success').text(dlcAdmin.i18n.replacedSuccess);
 
 					if (replaceAll && data.posts_updated > 1) {

@@ -85,11 +85,22 @@ class DLC_Replacer {
 			}
 		}
 
-		$targets = $replace_all
-			? DLC_Database::get_links_by_hash( $record->url_hash )
-			: array( $record );
-
-		if ( empty( $targets ) ) {
+		if ( $replace_all ) {
+			$targets = DLC_Database::get_links_by_hash( $record->url_hash );
+			// "Replace everywhere" only rewrites confirmed-broken links. Links the
+			// user deliberately ignored, or that are only "needs review", are left alone.
+			$targets = array_values(
+				array_filter(
+					$targets,
+					static function ( $target ) {
+						return DLC_Database::STATUS_BROKEN === ( $target->status ?? '' );
+					}
+				)
+			);
+			if ( empty( $targets ) ) {
+				$targets = array( $record );
+			}
+		} else {
 			$targets = array( $record );
 		}
 
@@ -151,6 +162,20 @@ class DLC_Replacer {
 
 		if ( 0 === $posts_updated && ! empty( $errors ) ) {
 			return new WP_Error( 'replace_failed', implode( ' ', $errors ) );
+		}
+
+		if ( 0 === $posts_updated ) {
+			// Nothing matched in the post content (the link may already have been
+			// changed by hand). Say so plainly instead of reporting a silent success:
+			// the record was rescanned above, so the list is still accurate.
+			return array(
+				'posts_updated' => 0,
+				'links_updated' => 0,
+				'new_url'       => $clean_new_url,
+				'warnings'      => array(
+					__( 'No matching link was found in the post content — it may already have been changed manually. The record was rechecked instead.', 'dead-link-checker' ),
+				),
+			);
 		}
 
 		return array(

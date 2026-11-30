@@ -189,7 +189,12 @@ class DLC_Admin {
 			if ( 'ignore' === $action ) {
 				DLC_Database::update_status( array( $link_id ), DLC_Database::STATUS_IGNORED );
 			} elseif ( 'restore' === $action ) {
-				DLC_Database::update_status( array( $link_id ), DLC_Database::STATUS_BROKEN );
+				// "Restore" only un-ignores a link. A Fixed record must never be
+				// resurrected as Broken by this action.
+				$record = DLC_Database::get_link( $link_id );
+				if ( $record && DLC_Database::STATUS_IGNORED === $record->status ) {
+					DLC_Database::update_status( array( $link_id ), DLC_Database::STATUS_BROKEN );
+				}
 			} elseif ( 'delete' === $action ) {
 				DLC_Database::delete_links( array( $link_id ) );
 			} elseif ( 'ignore_domain' === $action ) {
@@ -224,26 +229,47 @@ class DLC_Admin {
 			$bulk_action = sanitize_key( wp_unslash( $_POST['dlc_bulk_action'] ) );
 			$ids         = isset( $_POST['link_ids'] ) ? array_map( 'absint', (array) $_POST['link_ids'] ) : array();
 
-			if ( ! empty( $ids ) ) {
+			// Only a recognised action counts as done; anything else redirects
+			// without a success notice.
+			$allowed_bulk_actions = array( 'ignore', 'restore', 'delete', 'recheck' );
+			$bulk_applied         = false;
+
+			if ( ! empty( $ids ) && in_array( $bulk_action, $allowed_bulk_actions, true ) ) {
 				if ( 'ignore' === $bulk_action ) {
 					DLC_Database::update_status( $ids, DLC_Database::STATUS_IGNORED );
+					$bulk_applied = true;
 				} elseif ( 'restore' === $bulk_action ) {
-					DLC_Database::update_status( $ids, DLC_Database::STATUS_BROKEN );
+					// Only Ignored records can be marked Broken again.
+					$ignored_ids = array();
+					foreach ( $ids as $id ) {
+						$record = DLC_Database::get_link( $id );
+						if ( $record && DLC_Database::STATUS_IGNORED === $record->status ) {
+							$ignored_ids[] = $id;
+						}
+					}
+					if ( ! empty( $ignored_ids ) ) {
+						DLC_Database::update_status( $ignored_ids, DLC_Database::STATUS_BROKEN );
+					}
+					$bulk_applied = true;
 				} elseif ( 'delete' === $bulk_action ) {
 					DLC_Database::delete_links( $ids );
+					$bulk_applied = true;
 				} elseif ( 'recheck' === $bulk_action ) {
 					foreach ( $ids as $id ) {
 						self::recheck_single_record( $id );
 					}
+					$bulk_applied = true;
 				}
+			}
+
+			$redirect_args = array( 'page' => self::PAGE_SLUG );
+			if ( $bulk_applied ) {
+				$redirect_args['dlc_notice'] = 'bulk_done';
 			}
 
 			wp_safe_redirect(
 				add_query_arg(
-					array(
-						'page'       => self::PAGE_SLUG,
-						'dlc_notice' => 'bulk_done',
-					),
+					$redirect_args,
 					wp_get_referer() ? wp_get_referer() : admin_url( 'admin.php?page=' . self::PAGE_SLUG )
 				)
 			);
@@ -847,6 +873,10 @@ class DLC_Admin {
 
 	/**
 	 * AJAX handler: Run one batch of posts during a manual "Scan Now".
+	 *
+	 * Scan progress (offset and counters) is kept server-side in dlc_scan_state,
+	 * so the values the browser sends are ignored: a tampered request cannot
+	 * skip batches or inflate the stored scan stats.
 	 */
 	public static function ajax_run_scan_batch() {
 		check_ajax_referer( 'dlc_ajax_nonce', 'nonce' );
@@ -855,18 +885,53 @@ class DLC_Admin {
 			wp_send_json_error( array( 'message' => __( 'Unauthorized.', 'dead-link-checker' ) ), 403 );
 		}
 
-		$offset        = isset( $_POST['offset'] ) ? absint( $_POST['offset'] ) : 0;
-		$links_checked = isset( $_POST['links_checked'] ) ? absint( $_POST['links_checked'] ) : 0;
-		$broken_found  = isset( $_POST['broken_found'] ) ? absint( $_POST['broken_found'] ) : 0;
+		$state = get_option( 'dlc_scan_state', array() );
+		if ( ! is_array( $state ) ) {
+			$state = array();
+		}
+
+		$offset = absint( $state['offset'] ?? 0 );
+		if ( 0 !== $offset && ! get_transient( 'dlc_scan_lock' ) ) {
+			// Leftover state from a scan that died before finishing (lock
+			// expired): start over instead of resuming stale progress.
+			$offset = 0;
+		}
+		if ( 0 === $offset ) {
+			if ( ! DLC_Cron::acquire_scan_lock() ) {
+				wp_send_json_error(
+					array( 'message' => __( 'Another scan is already running. Please wait for it to finish and try again.', 'dead-link-checker' ) ),
+					409
+				);
+			}
+			$state = array(
+				'offset'        => 0,
+				'links_checked' => 0,
+				'broken_found'  => 0,
+			);
+		} else {
+			DLC_Cron::refresh_scan_lock();
+		}
 
 		$result = DLC_Scanner::run_batch(
 			$offset,
 			5,
-			array(
-				'links_checked' => $links_checked,
-				'broken_found'  => $broken_found,
-			)
+			$state
 		);
+
+		if ( $result['completed'] ) {
+			delete_option( 'dlc_scan_state' );
+			DLC_Cron::release_scan_lock();
+		} else {
+			update_option(
+				'dlc_scan_state',
+				array(
+					'offset'        => $result['next_offset'],
+					'links_checked' => $result['links_checked'],
+					'broken_found'  => $result['broken_found'],
+				),
+				false
+			);
+		}
 
 		wp_send_json_success( $result );
 	}

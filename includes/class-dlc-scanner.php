@@ -259,6 +259,7 @@ class DLC_Scanner {
 		$links               = self::extract_links( $html, $base_url );
 		$checked             = 0;
 		$broken              = 0;
+		$checked_hashes      = array();
 		$still_broken_hashes = array();
 
 		foreach ( $links as $link ) {
@@ -278,7 +279,8 @@ class DLC_Scanner {
 			}
 
 			++$checked;
-			$status = self::check_url( $resolved_url, (int) $settings['timeout'] );
+			$checked_hashes[] = md5( $resolved_url );
+			$status           = self::check_url( $resolved_url, (int) $settings['timeout'] );
 
 			if ( self::STATE_OK !== $status['state'] ) {
 				// Only confirmed-dead links count towards the "broken found" total.
@@ -302,7 +304,10 @@ class DLC_Scanner {
 			}
 		}
 
-		DLC_Database::prune_resolved_for_post( $post_id, array_unique( $still_broken_hashes ), $source_type );
+		// Only remove records for links that were actually checked in this scan.
+		// A link skipped because its domain is ignored, or because internal /
+		// external checking is switched off, keeps its existing record.
+		DLC_Database::prune_checked_for_post( $post_id, $checked_hashes, array_unique( $still_broken_hashes ), $source_type );
 
 		return array(
 			'checked' => $checked,
@@ -330,7 +335,7 @@ class DLC_Scanner {
 		$resolved = self::normalize_and_resolve_url( $raw_url, home_url( '/' ) );
 
 		if ( ! $resolved ) {
-			DLC_Database::prune_resolved_for_post( $menu_item_id, array(), DLC_Database::SOURCE_MENU );
+			// Not a checkable URL: leave any existing record alone.
 			return array(
 				'checked' => 0,
 				'broken'  => 0,
@@ -340,7 +345,6 @@ class DLC_Scanner {
 		$settings        = DLC_Plugin::get_settings();
 		$ignored_domains = $settings['ignored_domains'] ?? array();
 		if ( self::is_domain_ignored( $resolved, $ignored_domains ) ) {
-			DLC_Database::prune_resolved_for_post( $menu_item_id, array(), DLC_Database::SOURCE_MENU );
 			return array(
 				'checked' => 0,
 				'broken'  => 0,
@@ -352,7 +356,6 @@ class DLC_Scanner {
 		$is_internal = ( $link_host === $site_host );
 
 		if ( ( $is_internal && empty( $settings['check_internal'] ) ) || ( ! $is_internal && empty( $settings['check_external'] ) ) ) {
-			DLC_Database::prune_resolved_for_post( $menu_item_id, array(), DLC_Database::SOURCE_MENU );
 			return array(
 				'checked' => 0,
 				'broken'  => 0,
@@ -381,7 +384,7 @@ class DLC_Scanner {
 			);
 		}
 
-		DLC_Database::prune_resolved_for_post( $menu_item_id, $still_broken_hashes, DLC_Database::SOURCE_MENU );
+		DLC_Database::prune_checked_for_post( $menu_item_id, array( md5( $resolved ) ), $still_broken_hashes, DLC_Database::SOURCE_MENU );
 
 		return array(
 			'checked' => 1,
@@ -757,13 +760,20 @@ class DLC_Scanner {
 
 		$code = (int) wp_remote_retrieve_response_code( $response );
 
-		if ( $code >= 100 && $code < 400 ) {
-			return self::build_result( self::STATE_OK, $code, '' );
-		}
-
 		$message = wp_remote_retrieve_response_message( $response );
 		if ( ! $message ) {
 			$message = sprintf( 'HTTP %d', $code );
+		}
+
+		if ( $code >= 100 && $code < 300 ) {
+			return self::build_result( self::STATE_OK, $code, '' );
+		}
+
+		if ( $code >= 300 && $code < 400 ) {
+			// A 3xx here means the redirect limit was hit (a redirect loop or
+			// chain), so the link cannot be confirmed live. Flag it for review
+			// rather than recording it as working.
+			return self::build_result( self::STATE_UNCERTAIN, $code, $message );
 		}
 
 		// Only "not found" and "gone" are definitive. 401/403/429/5xx and odd codes need a human.

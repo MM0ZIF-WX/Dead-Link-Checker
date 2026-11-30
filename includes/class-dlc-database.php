@@ -203,6 +203,13 @@ class DLC_Database {
 				$formats[]          = '%d';
 			}
 
+			if ( self::STATUS_FIXED === $existing->status ) {
+				// A link that broke again after being fixed must not keep
+				// pointing at the old replacement URL in the Fixed list.
+				$update['replaced_with'] = '';
+				$formats[]               = '%s';
+			}
+
 			$wpdb->update( $table, $update, array( 'id' => (int) $existing->id ), $formats, array( '%d' ) );
 
 			return (int) $existing->id;
@@ -265,6 +272,62 @@ class DLC_Database {
 		$wpdb->query(
 			$wpdb->prepare(
 				"DELETE FROM {$table} WHERE post_id = %d AND source_type = %s AND status IN (%s, %s) AND url_hash NOT IN ({$placeholders})",
+				$params
+			)
+		);
+	}
+
+	/**
+	 * Remove previously-recorded broken links for a post + source type that were
+	 * actually checked in this scan and are no longer broken.
+	 *
+	 * Unlike prune_resolved_for_post(), links that were skipped this scan
+	 * (ignored domain, internal/external checking switched off, or not found in
+	 * the content) are left alone instead of being deleted unseen.
+	 *
+	 * @param int    $post_id             Post ID.
+	 * @param array  $checked_hashes      Array of md5 URL hashes checked in this scan.
+	 * @param array  $still_broken_hashes Array of md5 URL hashes still found broken.
+	 * @param string $source_type         Source type ('content', 'excerpt', 'menu').
+	 */
+	public static function prune_checked_for_post( $post_id, array $checked_hashes, array $still_broken_hashes, $source_type = self::SOURCE_CONTENT ) {
+		global $wpdb;
+
+		if ( empty( $checked_hashes ) ) {
+			return;
+		}
+
+		$table       = self::get_table_name();
+		$post_id     = absint( $post_id );
+		$source_type = sanitize_key( $source_type );
+
+		$checked_hashes      = array_values( array_unique( $checked_hashes ) );
+		$still_broken_hashes = array_values( array_unique( $still_broken_hashes ) );
+
+		$checked_placeholders = implode( ',', array_fill( 0, count( $checked_hashes ), '%s' ) );
+		$params               = array_merge(
+			array( $post_id, $source_type, self::STATUS_BROKEN, self::STATUS_UNCERTAIN ),
+			$checked_hashes
+		);
+
+		if ( empty( $still_broken_hashes ) ) {
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			$wpdb->query(
+				$wpdb->prepare(
+					"DELETE FROM {$table} WHERE post_id = %d AND source_type = %s AND status IN (%s, %s) AND url_hash IN ({$checked_placeholders})",
+					$params
+				)
+			);
+			return;
+		}
+
+		$still_placeholders = implode( ',', array_fill( 0, count( $still_broken_hashes ), '%s' ) );
+		$params             = array_merge( $params, $still_broken_hashes );
+
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$wpdb->query(
+			$wpdb->prepare(
+				"DELETE FROM {$table} WHERE post_id = %d AND source_type = %s AND status IN (%s, %s) AND url_hash IN ({$checked_placeholders}) AND url_hash NOT IN ({$still_placeholders})",
 				$params
 			)
 		);
@@ -521,7 +584,9 @@ class DLC_Database {
 			array( '%d' )
 		);
 
-		return false !== $updated;
+		// $wpdb->update() returns 0 when no rows changed, which is not a success:
+		// it means the record did not exist.
+		return ( $updated > 0 );
 	}
 
 	/**
