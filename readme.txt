@@ -2,7 +2,7 @@
 Author: Marcus Hazel-McGown - MM0ZIF - https://mm0zif.radio
 Tags: broken links, dead links, link checker, 404, url replacer
 Requires at least: 5.8
-Tested up to: 6.7
+Tested up to: 7.1
 Requires PHP: 7.4
 Stable tag: 1.2.1
 License: GPLv2 or later
@@ -31,6 +31,7 @@ Dead Link Checker & Replacer keeps your WordPress site free of 404s and broken e
 == Changelog ==
 
 = 1.2.1 =
+* New: A quiet footer credit at the bottom of the Detected Links and Settings pages, with the plugin version, the author, and the download link.
 * New: Scan lock — a manual "Scan Now" and the automatic 24-hour scan can no longer run at the same time and corrupt each other's progress. A manual scan that finds one already running waits instead of starting over it.
 * Fix: Manual scan progress is now kept server-side instead of trusting the offset and counters sent by the browser.
 * Fix: "Replace across all posts" now only rewrites confirmed-broken links, so it no longer changes links you ignored or that are only "needs review".

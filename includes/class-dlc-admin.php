@@ -328,8 +328,34 @@ class DLC_Admin {
 			} else {
 				self::render_links_tab();
 			}
+
+			self::render_plugin_footer();
 			?>
 		</div>
+		<?php
+	}
+
+	/**
+	 * Render the quiet footer credit shown at the bottom of both tabs.
+	 *
+	 * A single muted line, on this plugin's own pages only: the version (so
+	 * support requests can state it), the author, and where to download it.
+	 * Nothing is shown on the public site and nothing nags the user.
+	 */
+	private static function render_plugin_footer() {
+		?>
+		<p class="dlc-footer">
+			<?php
+			// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Link HTML is built from esc_url()/esc_html__() below.
+			printf(
+				/* translators: 1: Plugin version, 2: Author link, 3: Download link */
+				esc_html__( 'Dead Link Checker & Replacer %1$s — developed by %2$s · %3$s', 'dead-link-checker' ),
+				esc_html( DLC_VERSION ),
+				'<a href="' . esc_url( 'https://mm0zif.radio' ) . '" target="_blank" rel="noopener noreferrer">' . esc_html__( 'Marcus Hazel-McGown (MM0ZIF)', 'dead-link-checker' ) . '</a>',
+				'<a href="' . esc_url( 'https://github.com/MM0ZIF-WX/Dead-Link-Checker' ) . '" target="_blank" rel="noopener noreferrer">' . esc_html__( 'Free download on GitHub', 'dead-link-checker' ) . '</a>'
+			);
+			?>
+		</p>
 		<?php
 	}
 

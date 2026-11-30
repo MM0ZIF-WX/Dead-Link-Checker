@@ -287,3 +287,15 @@
 	border-color: #72aee6;
 	color: #135e96;
 }
+
+.dlc-footer {
+	margin-top: 24px;
+	padding-top: 12px;
+	border-top: 1px solid #dcdcde;
+	color: #646970;
+	font-size: 12px;
+}
+
+.dlc-footer a {
+	color: #646970;
+}
