@@ -69,6 +69,31 @@ class DLC_Admin {
 			'dashicons-editor-unlink',
 			80
 		);
+
+		/*
+		 * Register the links page as its own first submenu item explicitly.
+		 * WordPress only copies the parent page into the submenu when some
+		 * other add_submenu_page() call runs first (see add_submenu_page()
+		 * in wp-admin/includes/plugin.php) — and only when that call's slug
+		 * differs from the parent slug. Until now the submenu existed solely
+		 * because the Pro add-on's Redirects submenu triggered that copy, so
+		 * with Pro inactive there was no submenu at all and the whole
+		 * structure depended on Pro's call running. Registering it here makes
+		 * the submenu exist with or without Pro, independent of plugin load
+		 * order: because menu_slug === parent_slug here, the auto-add is
+		 * skipped and this call adds exactly one "Dead Links" entry; Pro's
+		 * Redirects submenu then appends second, giving
+		 * [Dead Links, Redirects]. The top-level link keeps pointing at the
+		 * links page, since it is the first submenu item.
+		 */
+		add_submenu_page(
+			self::PAGE_SLUG,
+			__( 'Dead Link Checker', 'dead-link-checker' ),
+			__( 'Dead Links', 'dead-link-checker' ),
+			'manage_options',
+			self::PAGE_SLUG,
+			array( __CLASS__, 'render_page' )
+		);
 	}
 
 	/**
@@ -398,15 +423,29 @@ class DLC_Admin {
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
 		$paged = isset( $_GET['paged'] ) ? max( 1, absint( $_GET['paged'] ) ) : 1;
 
+		// Kind filter for the All / Links / Images tabs: 'link' for anchor
+		// links, 'image' for broken images of any kind, 'all' for both.
+		// Anything else falls back to 'all'.
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
+		$kind = isset( $_GET['kind'] ) ? sanitize_key( wp_unslash( $_GET['kind'] ) ) : 'all';
+		if ( ! in_array( $kind, array( 'all', 'link', 'image' ), true ) ) {
+			$kind = 'all';
+		}
+
 		$per_page = 20;
 		$result   = DLC_Database::query_links(
 			array(
 				'status'   => ( 'all' === $status ) ? '' : $status,
 				'search'   => $search,
+				'kind'     => ( 'all' === $kind ) ? '' : $kind,
 				'per_page' => $per_page,
 				'paged'    => $paged,
 			)
 		);
+
+		// Kind-tab counts are per-kind totals within the currently selected
+		// status view, so they always match the rows the tabs would show.
+		$kind_counts = DLC_Database::get_kind_counts( ( 'all' === $status ) ? '' : $status );
 
 		$items       = $result['items'];
 		$total_items = $result['total'];
@@ -426,6 +465,14 @@ class DLC_Admin {
 						<?php echo esc_html( number_format_i18n( $counts[ DLC_Database::STATUS_UNCERTAIN ] ) ); ?>
 					</strong>
 				</div>
+				<?php if ( ( $counts['images_broken'] + $counts['images_uncertain'] ) > 0 ) : ?>
+					<div class="dlc-stat">
+						<span class="dlc-stat-label"><?php esc_html_e( 'Broken Images', 'dead-link-checker' ); ?></span>
+						<strong class="dlc-stat-value">
+							<?php echo esc_html( number_format_i18n( $counts['images_broken'] + $counts['images_uncertain'] ) ); ?>
+						</strong>
+					</div>
+				<?php endif; ?>
 				<div class="dlc-stat">
 					<span class="dlc-stat-label"><?php esc_html_e( 'Last Scan', 'dead-link-checker' ); ?></span>
 					<strong class="dlc-stat-value">
@@ -464,6 +511,41 @@ class DLC_Admin {
 			</div>
 		</div>
 
+		<div class="dlc-kind-filter">
+			<ul class="subsubsub">
+				<?php
+				$kind_tabs = array(
+					'all'   => __( 'All', 'dead-link-checker' ),
+					'link'  => __( 'Links', 'dead-link-checker' ),
+					'image' => __( 'Images', 'dead-link-checker' ),
+				);
+				$kind_tab_links = array();
+				foreach ( $kind_tabs as $kind_key => $kind_label ) {
+					$kind_url_args = array(
+						'page'   => self::PAGE_SLUG,
+						'tab'    => 'links',
+						'status' => $status,
+						'kind'   => $kind_key,
+					);
+					if ( '' !== $search ) {
+						$kind_url_args['s'] = $search;
+					}
+					$kind_url   = add_query_arg( $kind_url_args, admin_url( 'admin.php' ) );
+					$kind_class = ( $kind === $kind_key ) ? ' class="current"' : '';
+					$kind_tab_links[] = sprintf(
+						'<a href="%1$s"%2$s>%3$s <span class="count">(%4$s)</span></a>',
+						esc_url( $kind_url ),
+						$kind_class,
+						esc_html( $kind_label ),
+						esc_html( number_format_i18n( $kind_counts[ $kind_key ] ?? 0 ) )
+					);
+				}
+				// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
+				echo implode( ' | ', $kind_tab_links );
+				?>
+			</ul>
+		</div>
+
 		<div class="dlc-toolbar">
 			<ul class="subsubsub">
 				<?php
@@ -476,14 +558,16 @@ class DLC_Admin {
 				);
 				$tab_links = array();
 				foreach ( $tabs as $tab_key => $tab_label ) {
-					$url   = add_query_arg(
-						array(
-							'page'   => self::PAGE_SLUG,
-							'tab'    => 'links',
-							'status' => $tab_key,
-						),
-						admin_url( 'admin.php' )
+					$tab_url_args = array(
+						'page'   => self::PAGE_SLUG,
+						'tab'    => 'links',
+						'status' => $tab_key,
+						'kind'   => $kind,
 					);
+					if ( '' !== $search ) {
+						$tab_url_args['s'] = $search;
+					}
+					$url   = add_query_arg( $tab_url_args, admin_url( 'admin.php' ) );
 					$class = ( $status === $tab_key ) ? ' class="current"' : '';
 					$tab_links[] = sprintf(
 						'<a href="%1$s"%2$s>%3$s <span class="count">(%4$s)</span></a>',
@@ -502,6 +586,7 @@ class DLC_Admin {
 				<input type="hidden" name="page" value="<?php echo esc_attr( self::PAGE_SLUG ); ?>" />
 				<input type="hidden" name="tab" value="links" />
 				<input type="hidden" name="status" value="<?php echo esc_attr( $status ); ?>" />
+				<input type="hidden" name="kind" value="<?php echo esc_attr( $kind ); ?>" />
 				<input type="search" name="s" value="<?php echo esc_attr( $search ); ?>" placeholder="<?php esc_attr_e( 'Search URL, text, or post...', 'dead-link-checker' ); ?>" />
 				<input type="submit" class="button" value="<?php esc_attr_e( 'Search', 'dead-link-checker' ); ?>" />
 			</form>
@@ -541,7 +626,13 @@ class DLC_Admin {
 					<?php if ( empty( $items ) ) : ?>
 						<tr>
 							<td colspan="6" class="dlc-empty-cell">
-								<?php esc_html_e( 'No links found in this view. Click "Scan Now" to check your site.', 'dead-link-checker' ); ?>
+								<?php
+								if ( 'image' === $kind ) {
+									esc_html_e( 'No images found in this view. Click "Scan Now" to check your site.', 'dead-link-checker' );
+								} else {
+									esc_html_e( 'No links found in this view. Click "Scan Now" to check your site.', 'dead-link-checker' );
+								}
+								?>
 							</td>
 						</tr>
 					<?php else : ?>
@@ -568,6 +659,9 @@ class DLC_Admin {
 		$row_id      = (int) $item->id;
 		$post_id     = (int) $item->post_id;
 		$source_type = $item->source_type ?? DLC_Database::SOURCE_CONTENT;
+		$kind        = $item->kind ?? DLC_Database::KIND_LINK;
+		$is_image    = DLC_Database::is_image_kind( $kind );
+		$kind_label  = $is_image ? DLC_Database::kind_label( $kind ) : '';
 		$edit_url    = get_edit_post_link( $post_id );
 		$view_url    = get_permalink( $post_id );
 		$badge_class = 'dlc-badge-error';
@@ -616,16 +710,37 @@ class DLC_Admin {
 			);
 		}
 		?>
-		<tr id="dlc-row-<?php echo esc_attr( $row_id ); ?>" data-link-id="<?php echo esc_attr( $row_id ); ?>">
+		<tr id="dlc-row-<?php echo esc_attr( $row_id ); ?>" data-link-id="<?php echo esc_attr( $row_id ); ?>" data-kind="<?php echo esc_attr( $kind ); ?>">
 			<th scope="row" class="check-column">
 				<input type="checkbox" name="link_ids[]" value="<?php echo esc_attr( $row_id ); ?>" class="dlc-row-checkbox" />
 			</th>
 			<td class="column-url">
 				<div class="dlc-url-cell">
+					<?php if ( $is_image ) : ?>
+						<img src="<?php echo esc_url( $item->url ); ?>" alt="" loading="lazy" class="dlc-image-thumb" />
+					<?php endif; ?>
 					<a href="<?php echo esc_url( $item->url ); ?>" target="_blank" rel="noopener noreferrer" class="dlc-broken-url">
 						<?php echo esc_html( $item->url ); ?>
 					</a>
 					<div class="dlc-meta-line">
+						<?php
+						// Type pill: every row carries one, so links and images are
+						// obvious at a glance. NOTE: this deliberately has no
+						// dlc-badge class — admin.js uses .dlc-badge to find and
+						// restyle the status badge after a replace/recheck, and
+						// must not touch the type pill.
+						if ( $is_image ) :
+							?>
+							<span class="dlc-type-pill dlc-type-image">
+								<span class="dashicons dashicons-format-image" aria-hidden="true"></span>
+								<?php echo esc_html( $kind_label ); ?>
+							</span>
+						<?php else : ?>
+							<span class="dlc-type-pill dlc-type-link">
+								<span class="dashicons dashicons-admin-links" aria-hidden="true"></span>
+								<?php esc_html_e( 'Link', 'dead-link-checker' ); ?>
+							</span>
+						<?php endif; ?>
 						<span class="dlc-badge <?php echo esc_attr( $badge_class ); ?>">
 							<?php echo esc_html( $badge_label ); ?>
 						</span>
@@ -661,7 +776,13 @@ class DLC_Admin {
 					<div class="dlc-editor-options">
 						<label>
 							<input type="checkbox" class="dlc-replace-all-cb" />
-							<?php esc_html_e( 'Replace across all posts & menus with this dead URL', 'dead-link-checker' ); ?>
+							<?php
+							if ( $is_image ) {
+								esc_html_e( 'Replace across all posts with this image URL', 'dead-link-checker' );
+							} else {
+								esc_html_e( 'Replace across all posts & menus with this dead URL', 'dead-link-checker' );
+							}
+							?>
 						</label>
 						<label>
 							<input type="checkbox" class="dlc-verify-url-cb" checked="checked" />
@@ -680,7 +801,13 @@ class DLC_Admin {
 				</div>
 			</td>
 			<td class="column-anchor">
-				<?php echo $item->anchor_text ? esc_html( $item->anchor_text ) : '<em>' . esc_html__( '(No text / image link)', 'dead-link-checker' ) . '</em>'; ?>
+				<?php if ( $item->anchor_text ) : ?>
+					<?php echo esc_html( $item->anchor_text ); ?>
+				<?php elseif ( $is_image ) : ?>
+					<em><?php esc_html_e( '(No alt text)', 'dead-link-checker' ); ?></em>
+				<?php else : ?>
+					<em><?php esc_html_e( '(No text / image link)', 'dead-link-checker' ); ?></em>
+				<?php endif; ?>
 			</td>
 			<td class="column-post">
 				<?php if ( DLC_Database::SOURCE_MENU === $source_type ) : ?>
@@ -977,7 +1104,25 @@ class DLC_Admin {
 		$replace_all = ! empty( $_POST['replace_all'] );
 		$verify_url  = ! empty( $_POST['verify_url'] );
 
-		$result = DLC_Replacer::replace_link( $link_id, $new_url, $replace_all, $verify_url );
+		// Optional link attributes (sent by Dead Link Checker Pro). Absent
+		// values mean "leave as-is"; anything invalid is dropped, never
+		// fatal, by DLC_Replacer::sanitize_link_attributes(). 'create_redirect'
+		// asks Pro to add a 301 redirect from the old URL to the new one.
+		$link_target     = isset( $_POST['link_target'] ) ? sanitize_key( wp_unslash( $_POST['link_target'] ) ) : '';
+		$link_rel        = isset( $_POST['link_rel'] ) ? (array) wp_unslash( $_POST['link_rel'] ) : array();
+		$create_redirect = ! empty( $_POST['create_redirect'] );
+
+		$result = DLC_Replacer::replace_link(
+			$link_id,
+			$new_url,
+			$replace_all,
+			$verify_url,
+			array(
+				'target'          => $link_target,
+				'rel'             => $link_rel,
+				'create_redirect' => $create_redirect,
+			)
+		);
 
 		if ( is_wp_error( $result ) ) {
 			wp_send_json_error( array( 'message' => $result->get_error_message() ) );
@@ -1036,6 +1181,7 @@ class DLC_Admin {
 			array(
 				'post_id'       => $record->post_id,
 				'source_type'   => $record->source_type ?? DLC_Database::SOURCE_CONTENT,
+				'kind'          => $record->kind ?? DLC_Database::KIND_LINK,
 				'url'           => $record->url,
 				'raw_url'       => $record->raw_url,
 				'anchor_text'   => $record->anchor_text,

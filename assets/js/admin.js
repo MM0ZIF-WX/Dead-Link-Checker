@@ -109,6 +109,24 @@
 			var replaceAll = $editor.find('.dlc-replace-all-cb').is(':checked') ? 1 : 0;
 			var verifyUrl = $editor.find('.dlc-verify-url-cb').is(':checked') ? 1 : 0;
 
+			// Optional Pro fields (Target dropdown + Rel checkboxes). They only
+			// exist when Dead Link Checker Pro is active; without it these stay
+			// empty and the replacement is unchanged.
+			var linkTarget = '';
+			var linkRel = [];
+			var $targetSelect = $editor.find('.dlc-link-target');
+			if ($targetSelect.length) {
+				linkTarget = $targetSelect.val() || '';
+			}
+			$editor.find('.dlc-link-rel:checked').each(function () {
+				linkRel.push($(this).val());
+			});
+
+			// Optional Pro field (301 redirect checkbox). It only exists
+			// when Dead Link Checker Pro is active and the old URL is on
+			// this site; without it the value stays 0 and nothing changes.
+			var createRedirect = $editor.find('.dlc-create-redirect-cb').is(':checked') ? 1 : 0;
+
 			if (!newUrl) {
 				$feedback.removeClass('is-success').addClass('is-error').text(dlcAdmin.i18n.emptyUrl);
 				return;
@@ -124,7 +142,10 @@
 				link_id: linkId,
 				new_url: newUrl,
 				replace_all: replaceAll,
-				verify_url: verifyUrl
+				verify_url: verifyUrl,
+				link_target: linkTarget,
+				link_rel: linkRel,
+				create_redirect: createRedirect
 			})
 				.done(function (response) {
 					if (!response || !response.success) {
@@ -144,7 +165,13 @@
 						return;
 					}
 
-					$feedback.removeClass('is-error').addClass('is-success').text(dlcAdmin.i18n.replacedSuccess);
+					var successText = dlcAdmin.i18n.replacedSuccess;
+					if (data.warnings && data.warnings.length) {
+						// Add-ons (e.g. Pro) append notes here, such as whether
+						// a 301 redirect was created or why one was refused.
+						successText += ' ' + data.warnings.join(' ');
+					}
+					$feedback.removeClass('is-error').addClass('is-success').text(successText);
 
 					if (replaceAll && data.posts_updated > 1) {
 						window.setTimeout(function () {

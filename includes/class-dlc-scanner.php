@@ -257,12 +257,49 @@ class DLC_Scanner {
 		$site_host       = strtolower( (string) wp_parse_url( home_url(), PHP_URL_HOST ) );
 
 		$links               = self::extract_links( $html, $base_url );
+
+		/**
+		 * Filter the items to check in an HTML fragment.
+		 *
+		 * Lets add-ons check more than anchor hrefs in the same scan pass
+		 * — e.g. Dead Link Checker Pro appends broken-image candidates
+		 * (img src, srcset entries, background-image urls). Each item is
+		 * array( 'url' => resolved absolute URL, 'raw_url' => URL as found
+		 * in the HTML, 'anchor_text' => display text or alt text,
+		 * 'kind' => record kind; 'link' when omitted ). Items are checked
+		 * with the same rules as links (internal/external settings,
+		 * ignored domains, the per-scan URL cache) and stored with the
+		 * same upsert, keyed by kind so a link and an image sharing one
+		 * URL stay separate records. With no callbacks the list is
+		 * unchanged and the scan behaves exactly as before.
+		 *
+		 * @param array  $links       Extracted anchor items.
+		 * @param int    $post_id     Post being scanned.
+		 * @param string $html        HTML fragment.
+		 * @param string $base_url    Permalink for resolving relative URLs.
+		 * @param string $source_type Source type ('content' or 'excerpt').
+		 * @param array  $settings    Plugin settings.
+		 */
+		$links = apply_filters( 'dlc_scan_extra_items', $links, $post_id, $html, $base_url, $source_type, $settings );
+		if ( ! is_array( $links ) ) {
+			$links = array();
+		}
+
 		$checked             = 0;
 		$broken              = 0;
-		$checked_hashes      = array();
-		$still_broken_hashes = array();
+		$checked_by_kind     = array();
+		$still_broken_by_kind = array();
 
 		foreach ( $links as $link ) {
+			if ( ! is_array( $link ) || empty( $link['url'] ) ) {
+				continue;
+			}
+
+			$kind = sanitize_key( $link['kind'] ?? DLC_Database::KIND_LINK );
+			if ( ! in_array( $kind, DLC_Database::allowed_kinds(), true ) ) {
+				$kind = DLC_Database::KIND_LINK;
+			}
+
 			$resolved_url = $link['url'];
 			if ( self::is_domain_ignored( $resolved_url, $ignored_domains ) ) {
 				continue;
@@ -279,23 +316,24 @@ class DLC_Scanner {
 			}
 
 			++$checked;
-			$checked_hashes[] = md5( $resolved_url );
-			$status           = self::check_url( $resolved_url, (int) $settings['timeout'] );
+			$checked_by_kind[ $kind ][] = md5( $resolved_url );
+			$status                      = self::check_url( $resolved_url, (int) $settings['timeout'] );
 
 			if ( self::STATE_OK !== $status['state'] ) {
 				// Only confirmed-dead links count towards the "broken found" total.
 				if ( self::STATE_BROKEN === $status['state'] ) {
 					++$broken;
 				}
-				$still_broken_hashes[] = md5( $resolved_url );
+				$still_broken_by_kind[ $kind ][] = md5( $resolved_url );
 
 				DLC_Database::upsert_broken_link(
 					array(
 						'post_id'       => $post_id,
 						'source_type'   => $source_type,
+						'kind'          => $kind,
 						'url'           => $resolved_url,
-						'raw_url'       => $link['raw_url'],
-						'anchor_text'   => $link['anchor_text'],
+						'raw_url'       => $link['raw_url'] ?? $resolved_url,
+						'anchor_text'   => $link['anchor_text'] ?? '',
 						'http_code'     => $status['http_code'],
 						'error_message' => $status['error_message'],
 						'status'        => $status['state'],
@@ -307,7 +345,11 @@ class DLC_Scanner {
 		// Only remove records for links that were actually checked in this scan.
 		// A link skipped because its domain is ignored, or because internal /
 		// external checking is switched off, keeps its existing record.
-		DLC_Database::prune_checked_for_post( $post_id, $checked_hashes, array_unique( $still_broken_hashes ), $source_type );
+		// Pruning is per kind: a link and an image sharing one URL must not
+		// prune each other.
+		foreach ( $checked_by_kind as $kind => $hashes ) {
+			DLC_Database::prune_checked_for_post( $post_id, $hashes, array_unique( $still_broken_by_kind[ $kind ] ?? array() ), $source_type, $kind );
+		}
 
 		return array(
 			'checked' => $checked,

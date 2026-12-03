@@ -20,7 +20,11 @@ define( 'DLC_VERSION', '1.2.1' );
 define( 'DLC_PLUGIN_FILE', __FILE__ );
 define( 'DLC_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'DLC_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
-define( 'DLC_DB_VERSION', '1.2.1' );
+// DB version 1.2.2: adds the 'kind' column (link vs broken-image records)
+// and changes the unique key to (post_id, source_type, kind, url_hash).
+// The plugin header stays 1.2.1 until Marcus ships this as 1.2.2;
+// the DB version alone is what triggers the schema upgrade on init.
+define( 'DLC_DB_VERSION', '1.2.2' );
 
 require_once DLC_PLUGIN_DIR . 'includes/class-dlc-database.php';
 require_once DLC_PLUGIN_DIR . 'includes/class-dlc-scanner.php';
